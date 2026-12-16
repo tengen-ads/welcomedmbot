@@ -19,7 +19,6 @@ logging.basicConfig(level=logging.INFO)
 
 MASTER_BOT_TOKEN = os.getenv("BOT_TOKEN")
 OWNER_ID = int(os.getenv("OWNER_ID", "0"))
-# Render automatically sets RENDER_EXTERNAL_URL (e.g., https://welcomedmbot.onrender.com)
 BASE_URL = os.getenv("RENDER_EXTERNAL_URL", "https://welcomedmbot.onrender.com").rstrip("/")
 
 master_bot = Bot(token=MASTER_BOT_TOKEN)
@@ -27,7 +26,6 @@ master_dp = Dispatcher()
 master_router = Router()
 master_dp.include_router(master_router)
 
-# Client bots cache: {bot_id: Bot}
 client_bots_cache = {}
 client_dp = Dispatcher()
 client_router = Router()
@@ -205,11 +203,11 @@ async def send_serialized_message(target_bot: Bot, user, msg_data: dict, pin: bo
 
         if pin and sent_msg:
             await target_bot.pin_chat_message(chat_id=user_id, message_id=sent_msg.message_id)
-        logging.info(f"[SENT OK] Sent {ctype} to user {user_id}")
+        logging.info(f"✅ [SENT OK] Sent {ctype} to user {user_id}")
     except Exception as e:
-        logging.error(f"[SEND ERROR] Failed to send {ctype} to {user_id}: {e}")
+        logging.error(f"❌ [SEND ERROR] Failed to send {ctype} to {user_id}: {e}")
 
-# --- Shared Client Bot Handlers (Webhook Driven — Zero Polling Lag!) ---
+# --- Shared Client Bot Handlers (Fixed update.bot access!) ---
 @client_router.message(CommandStart())
 async def client_bot_start(message: Message):
     me_info = await master_bot.get_me()
@@ -220,39 +218,43 @@ async def client_bot_start(message: Message):
     )
 
 @client_router.chat_join_request()
-async def handle_join_req(update: ChatJoinRequest, bot: Bot):
-    bot_id = bot.id
+async def handle_join_req(update: ChatJoinRequest):
+    c_bot = update.bot
+    bot_id = c_bot.id
     user = update.from_user
-    logging.info(f"🔥 [WEBHOOK JOIN REQUEST] Bot={bot_id} | User={user.id} ({user.full_name}) | Chat={update.chat.title}")
+    logging.info(f"🔥 [JOIN REQUEST RECEIVED] Bot={bot_id} | User={user.id} ({user.full_name}) | Chat={update.chat.title}")
     
     cfg = await db.get_bot_config(bot_id)
     if not cfg:
+        logging.warning(f"⚠️ No config found in DB for bot {bot_id}")
         return
     msgs = await db.get_sequence_messages(bot_id, "join")
     logging.info(f"📦 Sending {len(msgs)} join messages to {user.id}")
     for idx, m in enumerate(msgs):
         pin_this = cfg.get("pin_msg", False) and (idx == len(msgs) - 1)
-        await send_serialized_message(bot, user, m, pin=pin_this)
+        await send_serialized_message(c_bot, user, m, pin=pin_this)
         await asyncio.sleep(0.35)
 
 @client_router.chat_member(ChatMemberUpdatedFilter(IS_NOT_MEMBER >> IS_MEMBER))
-async def handle_approved(event: ChatMemberUpdated, bot: Bot):
-    bot_id = bot.id
+async def handle_approved(event: ChatMemberUpdated):
+    c_bot = event.bot
+    bot_id = c_bot.id
     user = event.new_chat_member.user
-    logging.info(f"✅ [WEBHOOK APPROVED/JOINED] Bot={bot_id} | User={user.id}")
+    logging.info(f"✅ [APPROVED/JOINED] Bot={bot_id} | User={user.id}")
     msgs = await db.get_sequence_messages(bot_id, "approval")
     for m in msgs:
-        await send_serialized_message(bot, user, m)
+        await send_serialized_message(c_bot, user, m)
         await asyncio.sleep(0.35)
 
 @client_router.chat_member(ChatMemberUpdatedFilter(IS_MEMBER >> IS_NOT_MEMBER))
-async def handle_left(event: ChatMemberUpdated, bot: Bot):
-    bot_id = bot.id
+async def handle_left(event: ChatMemberUpdated):
+    c_bot = event.bot
+    bot_id = c_bot.id
     user = event.old_chat_member.user
-    logging.info(f"🚪 [WEBHOOK LEFT] Bot={bot_id} | User={user.id}")
+    logging.info(f"🚪 [LEFT] Bot={bot_id} | User={user.id}")
     msgs = await db.get_sequence_messages(bot_id, "leave")
     for m in msgs:
-        await send_serialized_message(bot, user, m)
+        await send_serialized_message(c_bot, user, m)
         await asyncio.sleep(0.35)
 
 # --- Setup Webhook for any Client Bot ---
@@ -682,6 +684,7 @@ async def delete_selected_bot(message: Message, state: FSMContext):
 # --- Webhook Receiver Endpoint for Client Bots ---
 async def handle_client_webhook(request: web.Request):
     bot_id = int(request.match_info["bot_id"])
+    logging.info(f"📩 [RAW WEBHOOK HIT] Incoming payload for bot_id={bot_id}")
     c_bot = client_bots_cache.get(bot_id)
     if not c_bot:
         cfg = await db.get_bot_config(bot_id)
@@ -695,7 +698,7 @@ async def handle_client_webhook(request: web.Request):
         update = Update.model_validate(data, context={"bot": c_bot})
         asyncio.create_task(client_dp.feed_update(c_bot, update))
     except Exception as e:
-        logging.error(f"Webhook parse error for bot {bot_id}: {e}")
+        logging.error(f"❌ Webhook parse error for bot {bot_id}: {e}")
     return web.Response(text="OK")
 
 # --- Keep-Alive Web Server ---
@@ -714,7 +717,6 @@ async def main():
     site = web.TCPSite(runner, "0.0.0.0", port)
     await site.start()
 
-    # Set webhooks for all saved client bots from MongoDB
     saved_bots = await db.get_all_active_bots()
     for b in saved_bots:
         try:
