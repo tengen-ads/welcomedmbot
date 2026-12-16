@@ -136,8 +136,8 @@ async def send_serialized_message(target_bot: Bot, user_id: int, msg_data: dict,
     except Exception as e:
         logging.error(f"Error sending DM to {user_id}: {e}")
 
-# --- Client Bot Worker (Runs each client's bot independently) ---
-def create_client_dispatcher(bot_id: int):
+# --- Client Bot Worker (Fixed & Direct Bot Binding) ---
+def create_client_dispatcher(bot_id: int, c_bot: Bot):
     cdp = Dispatcher()
     crouter = Router()
     cdp.include_router(crouter)
@@ -151,28 +151,34 @@ def create_client_dispatcher(bot_id: int):
         )
 
     @crouter.chat_join_request()
-    async def handle_join_req(update: ChatJoinRequest, bot: Bot):
+    async def handle_join_req(update: ChatJoinRequest):
+        user_id = update.from_user.id
+        logging.info(f"[JOIN REQUEST] Bot {bot_id} received request from user {user_id}")
         cfg = await db.get_bot_config(bot_id)
         if not cfg:
             return
         msgs = await db.get_sequence_messages(bot_id, "join")
         for idx, m in enumerate(msgs):
             pin_this = cfg.get("pin_msg", False) and (idx == len(msgs) - 1)
-            await send_serialized_message(bot, update.from_user.id, m, pin=pin_this)
+            await send_serialized_message(c_bot, user_id, m, pin=pin_this)
             await asyncio.sleep(0.5)
 
     @crouter.chat_member(ChatMemberUpdatedFilter(IS_NOT_MEMBER >> IS_MEMBER))
-    async def handle_approved(event: ChatMemberUpdated, bot: Bot):
+    async def handle_approved(event: ChatMemberUpdated):
+        user_id = event.new_chat_member.user.id
+        logging.info(f"[APPROVED/JOINED] Bot {bot_id} user {user_id}")
         msgs = await db.get_sequence_messages(bot_id, "approval")
         for m in msgs:
-            await send_serialized_message(bot, event.new_chat_member.user.id, m)
+            await send_serialized_message(c_bot, user_id, m)
             await asyncio.sleep(0.5)
 
     @crouter.chat_member(ChatMemberUpdatedFilter(IS_MEMBER >> IS_NOT_MEMBER))
-    async def handle_left(event: ChatMemberUpdated, bot: Bot):
+    async def handle_left(event: ChatMemberUpdated):
+        user_id = event.old_chat_member.user.id
+        logging.info(f"[LEFT] Bot {bot_id} user {user_id}")
         msgs = await db.get_sequence_messages(bot_id, "leave")
         for m in msgs:
-            await send_serialized_message(bot, event.old_chat_member.user.id, m)
+            await send_serialized_message(c_bot, user_id, m)
             await asyncio.sleep(0.5)
 
     return cdp
@@ -184,7 +190,7 @@ async def start_client_bot_instance(token: str):
         await stop_client_bot_instance(me.id)
 
     await c_bot.delete_webhook(drop_pending_updates=True)
-    cdp = create_client_dispatcher(me.id)
+    cdp = create_client_dispatcher(me.id, c_bot)
     task = asyncio.create_task(
         cdp.start_polling(c_bot, allowed_updates=["message", "chat_join_request", "chat_member"], handle_signals=False)
     )
