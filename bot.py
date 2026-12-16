@@ -1,4 +1,5 @@
 import os
+import io
 import asyncio
 import logging
 from aiohttp import web
@@ -7,7 +8,7 @@ from aiogram.types import (
     Update, Message, CallbackQuery, ChatJoinRequest, ChatMemberUpdated,
     ReplyKeyboardMarkup, KeyboardButton,
     InlineKeyboardMarkup, InlineKeyboardButton,
-    MessageEntity
+    MessageEntity, BufferedInputFile
 )
 from aiogram.filters import CommandStart, ChatMemberUpdatedFilter, IS_MEMBER, IS_NOT_MEMBER
 from aiogram.fsm.context import FSMContext
@@ -137,8 +138,8 @@ def apply_user_variables(text: str, entities_data: list, user) -> tuple[str, lis
             )
     return new_text, final_entities
 
-# --- Message Serialization & Sending ---
-def serialize_message(message: Message):
+# --- Transfer Media to Client Bot so client bot gets its OWN valid file_id ---
+async def serialize_and_rehost_media(message: Message, target_bot_id: int, uploader_user_id: int):
     data = {
         "content_type": message.content_type,
         "text": message.text or message.caption or "",
@@ -159,16 +160,61 @@ def serialize_message(message: Message):
         if ent.type == "custom_emoji":
             premium_count += 1
 
+    # Identify if message has media
+    master_file_id = None
+    filename = "file"
     if message.photo:
-        data["file_id"] = message.photo[-1].file_id
+        master_file_id = message.photo[-1].file_id
+        filename = "photo.jpg"
     elif message.document:
-        data["file_id"] = message.document.file_id
+        master_file_id = message.document.file_id
+        filename = message.document.file_name or "document.apk"
     elif message.video:
-        data["file_id"] = message.video.file_id
+        master_file_id = message.video.file_id
+        filename = message.video.file_name or "video.mp4"
     elif message.voice:
-        data["file_id"] = message.voice.file_id
+        master_file_id = message.voice.file_id
+        filename = "voice.ogg"
     elif message.audio:
-        data["file_id"] = message.audio.file_id
+        master_file_id = message.audio.file_id
+        filename = message.audio.file_name or "audio.mp3"
+
+    if master_file_id:
+        # Download from Master Bot and re-upload via Client Bot to get Client Bot's own file_id
+        c_bot = client_bots_cache.get(target_bot_id)
+        if not c_bot:
+            cfg = await db.get_bot_config(target_bot_id)
+            c_bot = Bot(token=cfg["token"])
+            client_bots_cache[target_bot_id] = c_bot
+
+        file_info = await master_bot.get_file(master_file_id)
+        buf = io.BytesIO()
+        await master_bot.download_file(file_info.file_path, destination=buf)
+        input_file = BufferedInputFile(buf.getvalue(), filename=filename)
+
+        # Send silent temp copy via client bot to owner to capture client bot's own file_id, then delete temp msg
+        temp_msg = None
+        if message.photo:
+            temp_msg = await c_bot.send_photo(uploader_user_id, photo=input_file, disable_notification=True)
+            data["file_id"] = temp_msg.photo[-1].file_id
+        elif message.document:
+            temp_msg = await c_bot.send_document(uploader_user_id, document=input_file, disable_notification=True)
+            data["file_id"] = temp_msg.document.file_id
+        elif message.video:
+            temp_msg = await c_bot.send_video(uploader_user_id, video=input_file, disable_notification=True)
+            data["file_id"] = temp_msg.video.file_id
+        elif message.voice:
+            temp_msg = await c_bot.send_voice(uploader_user_id, voice=input_file, disable_notification=True)
+            data["file_id"] = temp_msg.voice.file_id
+        elif message.audio:
+            temp_msg = await c_bot.send_audio(uploader_user_id, audio=input_file, disable_notification=True)
+            data["file_id"] = temp_msg.audio.file_id
+
+        if temp_msg:
+            try:
+                await c_bot.delete_message(uploader_user_id, temp_msg.message_id)
+            except Exception:
+                pass
 
     return data, premium_count
 
@@ -207,7 +253,7 @@ async def send_serialized_message(target_bot: Bot, user, msg_data: dict, pin: bo
     except Exception as e:
         logging.error(f"❌ [SEND ERROR] Failed to send {ctype} to {user_id}: {e}")
 
-# --- Shared Client Bot Handlers (Fixed update.bot access!) ---
+# --- Shared Client Bot Handlers ---
 @client_router.message(CommandStart())
 async def client_bot_start(message: Message):
     me_info = await master_bot.get_me()
@@ -226,7 +272,6 @@ async def handle_join_req(update: ChatJoinRequest):
     
     cfg = await db.get_bot_config(bot_id)
     if not cfg:
-        logging.warning(f"⚠️ No config found in DB for bot {bot_id}")
         return
     msgs = await db.get_sequence_messages(bot_id, "join")
     logging.info(f"📦 Sending {len(msgs)} join messages to {user.id}")
@@ -240,7 +285,6 @@ async def handle_approved(event: ChatMemberUpdated):
     c_bot = event.bot
     bot_id = c_bot.id
     user = event.new_chat_member.user
-    logging.info(f"✅ [APPROVED/JOINED] Bot={bot_id} | User={user.id}")
     msgs = await db.get_sequence_messages(bot_id, "approval")
     for m in msgs:
         await send_serialized_message(c_bot, user, m)
@@ -251,7 +295,6 @@ async def handle_left(event: ChatMemberUpdated):
     c_bot = event.bot
     bot_id = c_bot.id
     user = event.old_chat_member.user
-    logging.info(f"🚪 [LEFT] Bot={bot_id} | User={user.id}")
     msgs = await db.get_sequence_messages(bot_id, "leave")
     for m in msgs:
         await send_serialized_message(c_bot, user, m)
@@ -262,13 +305,15 @@ async def setup_client_bot_webhook(token: str):
     c_bot = Bot(token=token)
     me = await c_bot.get_me()
     webhook_url = f"{BASE_URL}/webhook/client/{me.id}"
+    await c_bot.delete_webhook(drop_pending_updates=True)
     await c_bot.set_webhook(
         url=webhook_url,
-        allowed_updates=["message", "chat_join_request", "chat_member"],
+        allowed_updates=["message", "chat_join_request", "chat_member", "my_chat_member"],
         drop_pending_updates=True
     )
+    info = await c_bot.get_webhook_info()
     client_bots_cache[me.id] = c_bot
-    logging.info(f"🌐 Webhook set for @{me.username} ({me.id}) -> {webhook_url}")
+    logging.info(f"🌐 Webhook verified for @{me.username} ({me.id}) -> {info.url} | Err: {info.last_error_message}")
     return me
 
 async def remove_client_bot_webhook(bot_id: int):
@@ -455,10 +500,23 @@ async def start_add_seq_msg(message: Message, state: FSMContext):
 
 @master_router.message(MasterStates.waiting_msg_content)
 async def capture_seq_content(message: Message, state: FSMContext):
-    serialized, premium_count = serialize_message(message)
+    data = await state.get_data()
+    bot_id = data.get("selected_bot_id")
+    if not bot_id:
+        return
+    wait_msg = await message.answer("⏳ <i>Processing media & emojis...</i>", parse_mode="HTML")
+    try:
+        serialized, premium_count = await serialize_and_rehost_media(message, bot_id, message.from_user.id)
+    except Exception as e:
+        await wait_msg.edit_text(
+            f"❌ Media process karne mein error aaya! Pehle client bot ko ek baar <code>/start</code> bhej do.\n<code>{e}</code>",
+            parse_mode="HTML"
+        )
+        return
+
     await state.update_data(serialized=serialized)
     await state.set_state(MasterStates.waiting_msg_button_choice)
-    await message.answer(
+    await wait_msg.edit_text(
         f"✔️ <b>Message captured!</b>\n"
         f"<blockquote>✨ Premium emoji captured: <b>{premium_count}</b>\n\n"
         f"<b>Add a button?</b>\n"
@@ -684,7 +742,9 @@ async def delete_selected_bot(message: Message, state: FSMContext):
 # --- Webhook Receiver Endpoint for Client Bots ---
 async def handle_client_webhook(request: web.Request):
     bot_id = int(request.match_info["bot_id"])
-    logging.info(f"📩 [RAW WEBHOOK HIT] Incoming payload for bot_id={bot_id}")
+    data = await request.json()
+    logging.info(f"📩 [RAW WEBHOOK HIT] bot_id={bot_id} | keys={list(data.keys())}")
+    
     c_bot = client_bots_cache.get(bot_id)
     if not c_bot:
         cfg = await db.get_bot_config(bot_id)
@@ -694,11 +754,10 @@ async def handle_client_webhook(request: web.Request):
         client_bots_cache[bot_id] = c_bot
 
     try:
-        data = await request.json()
         update = Update.model_validate(data, context={"bot": c_bot})
-        asyncio.create_task(client_dp.feed_update(c_bot, update))
+        await client_dp.feed_update(c_bot, update)
     except Exception as e:
-        logging.error(f"❌ Webhook parse error for bot {bot_id}: {e}")
+        logging.exception(f"❌ Webhook handler error for bot {bot_id}: {e}")
     return web.Response(text="OK")
 
 # --- Keep-Alive Web Server ---
