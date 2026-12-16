@@ -34,33 +34,108 @@ class MasterStates(StatesGroup):
     waiting_client_admin_id = State()
     waiting_intro = State()
     waiting_msg_content = State()
-    waiting_msg_button = State()
+    waiting_msg_button_choice = State()
+    waiting_msg_button_input = State()
     waiting_remove_pos = State()
     waiting_reorder = State()
     waiting_grant_admin = State()
 
-# --- Keyboards ---
+# --- Safe Colored Button Helper ---
+def make_btn(text: str, style: str = None):
+    if style:
+        try:
+            return KeyboardButton(text=text, style=style)
+        except Exception:
+            pass
+    return KeyboardButton(text=text)
+
+# --- Master Home Keyboard ---
 def get_master_home_keyboard(is_owner: bool):
-    buttons = [[KeyboardButton(text="🤖 MY BOTS / MANAGE BOTS")]]
+    buttons = [[make_btn("🤖 MY BOTS / MANAGE BOTS", "primary")]]
     if is_owner:
-        buttons.insert(0, [KeyboardButton(text="➕ ADD NEW CLIENT BOT")])
+        buttons.insert(0, [make_btn("➕ ADD NEW CLIENT BOT", "success")])
     return ReplyKeyboardMarkup(keyboard=buttons, resize_keyboard=True)
 
+# --- Colored Admin Panel Keyboard ---
 def get_bot_panel_keyboard(pin_status: bool, is_owner: bool):
     pin_text = "ON" if pin_status else "OFF"
     kb = [
-        [KeyboardButton(text="⚠️ SET INTRO MSG")],
-        [KeyboardButton(text="➕ ADD MESSAGE"), KeyboardButton(text="🗑 REMOVE MESSAGE")],
-        [KeyboardButton(text="🔀 REORDER MESSAGE"), KeyboardButton(text="📋 LIST MESSAGES")],
-        [KeyboardButton(text="✅ ADD APPROVAL MSG"), KeyboardButton(text="❌ REMOVE APPROVAL MSG")],
-        [KeyboardButton(text="🚪 ADD LEAVE MSG"), KeyboardButton(text="🗑 REMOVE LEAVE MSG")],
-        [KeyboardButton(text="📋 LIST APPROVAL MSGS"), KeyboardButton(text="📋 LIST LEAVE MSGS")],
-        [KeyboardButton(text=f"📌 TOGGLE PIN MSG: {pin_text}")]
+        [make_btn("⚠️ SET INTRO MSG", "primary")],
+        [make_btn("➕ ADD MESSAGE", "success"), make_btn("🗑 REMOVE MESSAGE", "danger")],
+        [make_btn("🔀 REORDER MESSAGE", "primary"), make_btn("📋 LIST MESSAGES", "primary")],
+        [make_btn("✅ ADD APPROVAL MSG", "success"), make_btn("❌ REMOVE APPROVAL MSG", "danger")],
+        [make_btn("🚪 ADD LEAVE MSG", "success"), make_btn("🗑 REMOVE LEAVE MSG", "danger")],
+        [make_btn("📋 LIST APPROVAL MSGS", "primary"), make_btn("📋 LIST LEAVE MSGS", "primary")],
+        [make_btn(f"📌 TOGGLE PIN MSG: {pin_text}", "primary")]
     ]
     if is_owner:
-        kb.append([KeyboardButton(text="👤 GIVE CLIENT ACCESS"), KeyboardButton(text="🗑 DELETE THIS BOT")])
-    kb.append([KeyboardButton(text="🔙 BACK TO ALL BOTS")])
+        kb.append([make_btn("👤 GIVE CLIENT ACCESS", "success"), make_btn("🗑 DELETE THIS BOT", "danger")])
+    kb.append([make_btn("🔙 BACK TO ALL BOTS")])
     return ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True)
+
+# --- Yes / No Inline Keyboard for Button Prompt ---
+def get_yes_no_button_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="✅ YES (Add Button)", callback_data="add_btn:yes"),
+            InlineKeyboardButton(text="❌ NO (Save Directly)", callback_data="add_btn:no")
+        ]
+    ])
+
+# --- Dynamic Placeholders ({name}, {mention}, {username}) ---
+def apply_user_variables(text: str, entities_data: list, user) -> tuple[str, list]:
+    if not text:
+        return text, []
+
+    full_name = user.full_name or "Member"
+    username = f"@{user.username}" if user.username else full_name
+
+    replacements = {
+        "{name}": full_name,
+        "{username}": username,
+        "{mention}": full_name
+    }
+
+    ents = [dict(e) for e in entities_data]
+    new_text = text
+
+    for placeholder, val in replacements.items():
+        while placeholder in new_text:
+            idx = new_text.index(placeholder)
+            diff = len(val) - len(placeholder)
+            new_text = new_text[:idx] + val + new_text[idx + len(placeholder):]
+
+            for e in ents:
+                if e["offset"] > idx:
+                    e["offset"] += diff
+                elif e["offset"] <= idx < e["offset"] + e["length"]:
+                    e["length"] += diff
+
+            if placeholder == "{mention}":
+                ents.append({
+                    "type": "text_mention",
+                    "offset": idx,
+                    "length": len(val),
+                    "user": user
+                })
+
+    final_entities = []
+    for e in ents:
+        if e["type"] == "text_mention" and e.get("user"):
+            final_entities.append(
+                MessageEntity(type="text_mention", offset=e["offset"], length=e["length"], user=e["user"])
+            )
+        else:
+            final_entities.append(
+                MessageEntity(
+                    type=e["type"],
+                    offset=e["offset"],
+                    length=e["length"],
+                    url=e.get("url"),
+                    custom_emoji_id=e.get("custom_emoji_id")
+                )
+            )
+    return new_text, final_entities
 
 # --- Message Serialization & Sending ---
 def serialize_message(message: Message):
@@ -97,23 +172,18 @@ def serialize_message(message: Message):
 
     return data, premium_count
 
-async def send_serialized_message(target_bot: Bot, user_id: int, msg_data: dict, pin: bool = False):
-    entities = [
-        MessageEntity(
-            type=e["type"],
-            offset=e["offset"],
-            length=e["length"],
-            url=e.get("url"),
-            custom_emoji_id=e.get("custom_emoji_id")
-        ) for e in msg_data.get("entities", [])
-    ]
+async def send_serialized_message(target_bot: Bot, user, msg_data: dict, pin: bool = False):
+    user_id = user.id
+    raw_text = msg_data.get("text", "")
+    raw_ents = msg_data.get("entities", [])
+    text, entities = apply_user_variables(raw_text, raw_ents, user)
+
     markup = None
     if msg_data.get("button"):
         btn = msg_data["button"]
         markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=btn["text"], url=btn["url"])]])
 
     ctype = msg_data["content_type"]
-    text = msg_data.get("text", "")
     file_id = msg_data.get("file_id")
     sent_msg = None
 
@@ -133,10 +203,11 @@ async def send_serialized_message(target_bot: Bot, user_id: int, msg_data: dict,
 
         if pin and sent_msg:
             await target_bot.pin_chat_message(chat_id=user_id, message_id=sent_msg.message_id)
+        logging.info(f"[SENT OK] Sent {ctype} to user {user_id}")
     except Exception as e:
-        logging.error(f"Error sending DM to {user_id}: {e}")
+        logging.error(f"[SEND ERROR] Failed to send {ctype} to {user_id}: {e}")
 
-# --- Client Bot Worker (Fixed & Direct Bot Binding) ---
+# --- Client Bot Worker ---
 def create_client_dispatcher(bot_id: int, c_bot: Bot):
     cdp = Dispatcher()
     crouter = Router()
@@ -146,40 +217,39 @@ def create_client_dispatcher(bot_id: int, c_bot: Bot):
     async def client_bot_start(message: Message):
         me_info = await master_bot.get_me()
         await message.answer(
-            f"👋 Hello! Main ek Automated Channel Welcome Bot hoon.\n"
-            f"⚙️ Admin settings ke liye Master Bot (@{me_info.username}) open karein."
+            f"👋 Hello <b>{message.from_user.full_name}</b>!\n"
+            f"⚙️ Admin settings ke liye Master Bot (@{me_info.username}) open karein.",
+            parse_mode="HTML"
         )
 
     @crouter.chat_join_request()
     async def handle_join_req(update: ChatJoinRequest):
-        user_id = update.from_user.id
-        logging.info(f"[JOIN REQUEST] Bot {bot_id} received request from user {user_id}")
+        user = update.from_user
+        logging.info(f"🔥 [JOIN REQUEST TRIGGERED] Bot={bot_id} | User={user.id} ({user.full_name}) | Chat={update.chat.title}")
         cfg = await db.get_bot_config(bot_id)
         if not cfg:
             return
         msgs = await db.get_sequence_messages(bot_id, "join")
         for idx, m in enumerate(msgs):
             pin_this = cfg.get("pin_msg", False) and (idx == len(msgs) - 1)
-            await send_serialized_message(c_bot, user_id, m, pin=pin_this)
-            await asyncio.sleep(0.5)
+            await send_serialized_message(c_bot, user, m, pin=pin_this)
+            await asyncio.sleep(0.4)
 
     @crouter.chat_member(ChatMemberUpdatedFilter(IS_NOT_MEMBER >> IS_MEMBER))
     async def handle_approved(event: ChatMemberUpdated):
-        user_id = event.new_chat_member.user.id
-        logging.info(f"[APPROVED/JOINED] Bot {bot_id} user {user_id}")
+        user = event.new_chat_member.user
         msgs = await db.get_sequence_messages(bot_id, "approval")
         for m in msgs:
-            await send_serialized_message(c_bot, user_id, m)
-            await asyncio.sleep(0.5)
+            await send_serialized_message(c_bot, user, m)
+            await asyncio.sleep(0.4)
 
     @crouter.chat_member(ChatMemberUpdatedFilter(IS_MEMBER >> IS_NOT_MEMBER))
     async def handle_left(event: ChatMemberUpdated):
-        user_id = event.old_chat_member.user.id
-        logging.info(f"[LEFT] Bot {bot_id} user {user_id}")
+        user = event.old_chat_member.user
         msgs = await db.get_sequence_messages(bot_id, "leave")
         for m in msgs:
-            await send_serialized_message(c_bot, user_id, m)
-            await asyncio.sleep(0.5)
+            await send_serialized_message(c_bot, user, m)
+            await asyncio.sleep(0.4)
 
     return cdp
 
@@ -191,11 +261,12 @@ async def start_client_bot_instance(token: str):
 
     await c_bot.delete_webhook(drop_pending_updates=True)
     cdp = create_client_dispatcher(me.id, c_bot)
+    used_updates = cdp.resolve_used_update_types()
+    logging.info(f"🚀 Booting @{me.username} ({me.id}) with updates: {used_updates}")
     task = asyncio.create_task(
-        cdp.start_polling(c_bot, allowed_updates=["message", "chat_join_request", "chat_member"], handle_signals=False)
+        cdp.start_polling(c_bot, allowed_updates=used_updates, handle_signals=False)
     )
     running_bots[me.id] = {"bot": c_bot, "task": task}
-    logging.info(f"Started client bot @{me.username} ({me.id})")
     return me
 
 async def stop_client_bot_instance(bot_id: int):
@@ -217,8 +288,9 @@ async def master_start(message: Message, state: FSMContext):
         return
 
     await message.answer(
-        "🎛 **MASTER BOT FACTORY — CONTROL PANEL**\n\n"
-        "Yahan se aap apne aur apne clients ke saare Welcome Bots add aur manage kar sakte hain:",
+        "🎛 <b>MASTER BOT FACTORY — CONTROL PANEL</b>\n\n"
+        "<blockquote>Yahan se aap apne aur apne clients ke saare Welcome Bots add aur manage kar sakte hain.</blockquote>",
+        parse_mode="HTML",
         reply_markup=get_master_home_keyboard(is_owner)
     )
 
@@ -228,11 +300,12 @@ async def back_to_bots(message: Message, state: FSMContext):
     await show_my_bots(message)
 
 @master_router.message(F.text == "🤖 MY BOTS / MANAGE BOTS")
-async def show_my_bots(message: Message):
+async def show_my_bots(message: Message, state: FSMContext):
+    await state.set_state(None)
     uid = message.from_user.id
     bots = await db.get_user_accessible_bots(uid, OWNER_ID)
     if not bots:
-        await message.answer("📭 Abhi koi client bot add nahi hai. **`➕ ADD NEW CLIENT BOT`** dabakar pehla bot jodein.")
+        await message.answer("📭 Abhi koi client bot add nahi hai. <b>➕ ADD NEW CLIENT BOT</b> dabakar pehla bot jodein.", parse_mode="HTML")
         return
 
     inline_kb = []
@@ -244,7 +317,8 @@ async def show_my_bots(message: Message):
             )
         ])
     await message.answer(
-        "👇 **Apna Bot select karein jise edit karna hai:**",
+        "👇 <b>Apna Bot select karein jise edit karna hai:</b>",
+        parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=inline_kb)
     )
 
@@ -262,9 +336,11 @@ async def select_bot_callback(call: CallbackQuery, state: FSMContext):
         return
 
     await state.update_data(selected_bot_id=bot_id)
+    await state.set_state(None)
     await call.message.answer(
-        f"✅ Selected Bot: **{cfg['first_name']}** (@{cfg['username']})\n\n"
-        f"{cfg.get('intro_msg', '')}",
+        f"✅ <b>Selected Bot: {cfg['first_name']} (@{cfg['username']})</b>\n"
+        f"<blockquote>{cfg.get('intro_msg', 'Ready to edit!')}</blockquote>",
+        parse_mode="HTML",
         reply_markup=get_bot_panel_keyboard(cfg.get("pin_msg", False), uid == OWNER_ID)
     )
     await call.answer()
@@ -276,14 +352,15 @@ async def ask_new_bot_token(message: Message, state: FSMContext):
         return
     await state.set_state(MasterStates.waiting_new_token)
     await message.answer(
-        "🔑 Client ke naye bot ka **BOT TOKEN** bhejo (jo `@BotFather` se mila hai):"
+        "🔑 Client ke naye bot ka <b>BOT TOKEN</b> bhejo (jo @BotFather se mila hai):",
+        parse_mode="HTML"
     )
 
 @master_router.message(MasterStates.waiting_new_token)
 async def receive_new_bot_token(message: Message, state: FSMContext):
     token = (message.text or "").strip()
     if ":" not in token:
-        await message.answer("❌ Galat Bot Token! Sahi token bhejo (jaise `123456789:AAF...`).")
+        await message.answer("❌ Galat Bot Token! Sahi token bhejo (jaise <code>123456789:AAF...</code>).", parse_mode="HTML")
         return
 
     try:
@@ -292,13 +369,14 @@ async def receive_new_bot_token(message: Message, state: FSMContext):
         await state.update_data(new_bot_id=me.id, selected_bot_id=me.id)
         await state.set_state(MasterStates.waiting_client_admin_id)
         await message.answer(
-            f"🎉 **Bot Live Ho Gaya!**\n"
-            f"🤖 Name: **{me.first_name}** (@{me.username})\n\n"
+            f"🎉 <b>Bot Live Ho Gaya!</b>\n"
+            f"<blockquote>🤖 Name: <b>{me.first_name}</b> (@{me.username})</blockquote>\n"
             f"👤 Kya aap kisi client ko is bot ka admin access dena chahte hain?\n"
-            f"Client ki **Numeric Telegram ID** bhejo, ya khud manage karne ke liye **`SKIP`** likh kar bhejo."
+            f"Client ki <b>Numeric Telegram ID</b> bhejo, ya khud manage karne ke liye <b>SKIP</b> likh kar bhejo.",
+            parse_mode="HTML"
         )
     except Exception as e:
-        await message.answer(f"❌ Token invalid hai ya connect nahi ho paya:\n`{e}`")
+        await message.answer(f"❌ Token invalid hai ya connect nahi ho paya:\n<code>{e}</code>", parse_mode="HTML")
 
 @master_router.message(MasterStates.waiting_client_admin_id)
 async def receive_client_admin(message: Message, state: FSMContext):
@@ -309,15 +387,16 @@ async def receive_client_admin(message: Message, state: FSMContext):
     if txt.upper() != "SKIP":
         if txt.isdigit():
             await db.add_client_admin(bot_id, int(txt))
-            await message.answer(f"✅ Client ID `{txt}` ko is bot ka access de diya gaya hai!")
+            await message.answer(f"✅ Client ID <code>{txt}</code> ko is bot ka access de diya gaya hai!", parse_mode="HTML")
         else:
-            await message.answer("❌ Sirf numeric Telegram ID bhejo ya `SKIP` likho.")
+            await message.answer("❌ Sirf numeric Telegram ID bhejo ya <b>SKIP</b> likho.", parse_mode="HTML")
             return
 
     cfg = await db.get_bot_config(bot_id)
     await state.set_state(None)
     await message.answer(
-        f"⚙️ Ab neeche ke buttons se **@{cfg['username']}** ke welcome messages set karein:",
+        f"⚙️ Ab neeche ke buttons se <b>@{cfg['username']}</b> ke welcome messages set karein:",
+        parse_mode="HTML",
         reply_markup=get_bot_panel_keyboard(cfg.get("pin_msg", False), True)
     )
 
@@ -326,7 +405,7 @@ async def get_active_selected_bot(message: Message, state: FSMContext):
     data = await state.get_data()
     bot_id = data.get("selected_bot_id")
     if not bot_id:
-        await message.answer("⚠️ Pehle **`🤖 MY BOTS / MANAGE BOTS`** se kisi bot ko select karein.")
+        await message.answer("⚠️ Pehle <b>🤖 MY BOTS / MANAGE BOTS</b> se kisi bot ko select karein.", parse_mode="HTML")
         return None, None
     cfg = await db.get_bot_config(bot_id)
     uid = message.from_user.id
@@ -335,7 +414,7 @@ async def get_active_selected_bot(message: Message, state: FSMContext):
         return None, None
     return bot_id, cfg
 
-# --- Bot Panel Actions (Add/Remove/Reorder/List/Intro/Pin) ---
+# --- Bot Panel Actions ---
 @master_router.message(F.text == "⚠️ SET INTRO MSG")
 async def ask_intro_msg(message: Message, state: FSMContext):
     bot_id, _ = await get_active_selected_bot(message, state)
@@ -369,24 +448,68 @@ async def start_add_seq_msg(message: Message, state: FSMContext):
     await state.update_data(msg_type=mapping[message.text])
     await state.set_state(MasterStates.waiting_msg_content)
     await message.answer(
-        f"📩 Apna **{mapping[message.text].upper()}** message bhejo (Text, Photo, APK, Video ya Voice note — Premium Emojis ke saath):"
+        f"📩 Apna <b>{mapping[message.text].upper()}</b> message bhejo (Text, Photo, APK, Video ya Voice note — Premium Emojis ke saath):\n\n"
+        f"<blockquote>💡 Tip: Member ka naam dikhane ke liye message mein <code>{{name}}</code> ya <code>{{mention}}</code> likh sakte ho!</blockquote>",
+        parse_mode="HTML"
     )
 
 @master_router.message(MasterStates.waiting_msg_content)
 async def capture_seq_content(message: Message, state: FSMContext):
     serialized, premium_count = serialize_message(message)
     await state.update_data(serialized=serialized)
-    await state.set_state(MasterStates.waiting_msg_button)
+    await state.set_state(MasterStates.waiting_msg_button_choice)
     await message.answer(
-        f"✅ **Message captured!**\n"
-        f"✨ Premium emoji captured: **{premium_count}**\n\n"
-        f"**Add a button?**\n"
-        f"Format: `Button Text - https://link.com`\n"
-        f"Ya bina button ke save karne ke liye **`NO`** likho."
+        f"✔️ <b>Message captured!</b>\n"
+        f"<blockquote>✨ Premium emoji captured: <b>{premium_count}</b>\n\n"
+        f"<b>Add a button?</b>\n"
+        f"Neeche <b>YES</b> ya <b>NO</b> dabao:</blockquote>",
+        parse_mode="HTML",
+        reply_markup=get_yes_no_button_keyboard()
     )
 
-@master_router.message(MasterStates.waiting_msg_button)
-async def capture_seq_button(message: Message, state: FSMContext):
+# --- Inline Callback for YES / NO Button Choice ---
+@master_router.callback_query(F.data.in_(["add_btn:yes", "add_btn:no"]))
+async def handle_button_choice_callback(call: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    bot_id = data.get("selected_bot_id")
+    serialized = data.get("serialized")
+    msg_type = data.get("msg_type")
+
+    if not bot_id or not serialized:
+        await call.answer("⚠️ Session expire ho gaya, dobara message bhejo.", show_alert=True)
+        return
+
+    if call.data == "add_btn:yes":
+        await state.set_state(MasterStates.waiting_msg_button_input)
+        await call.message.edit_text(
+            "🔗 <b>Button ka naam aur link is format mein bhejo:</b>\n"
+            "<blockquote><code>JOIN VIP GROUP - https://t.me/your_link</code></blockquote>",
+            parse_mode="HTML"
+        )
+        await call.answer()
+        return
+
+    # If NO clicked -> Save directly without typing!
+    cfg = await db.get_bot_config(bot_id)
+    pos = await db.add_sequence_message(bot_id, msg_type, serialized)
+    await state.set_state(None)
+
+    await call.message.edit_text(
+        f"✔️ <b>Saved</b>\n"
+        f"<blockquote>Position <b>{pos}</b> saved with <b>0</b> button(s).</blockquote>\n"
+        f"🐉 <b>Message Sequence</b>\n"
+        f"<blockquote>These messages are sent automatically on {msg_type.upper()} event.</blockquote>",
+        parse_mode="HTML"
+    )
+    await call.message.answer(
+        f"⚙️ <b>@{cfg['username']}</b> — Agla action chunein:",
+        parse_mode="HTML",
+        reply_markup=get_bot_panel_keyboard(cfg.get("pin_msg", False), call.from_user.id == OWNER_ID)
+    )
+    await call.answer("Saved without button!")
+
+@master_router.message(MasterStates.waiting_msg_button_input)
+async def capture_seq_button_text(message: Message, state: FSMContext):
     bot_id, cfg = await get_active_selected_bot(message, state)
     if not bot_id:
         return
@@ -394,24 +517,30 @@ async def capture_seq_button(message: Message, state: FSMContext):
     serialized = data["serialized"]
     msg_type = data["msg_type"]
 
-    if message.text and message.text.strip().upper() != "NO":
-        if "-" in message.text:
-            parts = message.text.split("-", 1)
-            serialized["button"] = {"text": parts[0].strip(), "url": parts[1].strip()}
-        else:
-            await message.answer("❌ Format galat hai! Aise bhejo: `JOIN VIP GROUP - https://t.me/...` ya `NO` likho.")
-            return
+    if message.text and "-" in message.text:
+        parts = message.text.split("-", 1)
+        serialized["button"] = {"text": parts[0].strip(), "url": parts[1].strip()}
+    else:
+        await message.answer(
+            "❌ Format galat hai! Aise bhejo:\n<code>JOIN VIP GROUP - https://t.me/...</code>",
+            parse_mode="HTML"
+        )
+        return
 
     pos = await db.add_sequence_message(bot_id, msg_type, serialized)
-    btn_count = 1 if serialized.get("button") else 0
     await state.set_state(None)
     await message.answer(
-        f"✅ **Saved for @{cfg['username']}!**\nPosition **{pos}** saved with **{btn_count}** button(s).",
+        f"✔️ <b>Saved</b>\n"
+        f"<blockquote>Position <b>{pos}</b> saved with <b>1</b> button(s).</blockquote>\n"
+        f"🐉 <b>Message Sequence</b>\n"
+        f"<blockquote>These messages are sent automatically on {msg_type.upper()} event.</blockquote>",
+        parse_mode="HTML",
         reply_markup=get_bot_panel_keyboard(cfg.get("pin_msg", False), message.from_user.id == OWNER_ID)
     )
 
 @master_router.message(F.text.in_(["📋 LIST MESSAGES", "📋 LIST APPROVAL MSGS", "📋 LIST LEAVE MSGS"]))
 async def list_seq_msgs(message: Message, state: FSMContext):
+    await state.set_state(None)
     bot_id, cfg = await get_active_selected_bot(message, state)
     if not bot_id:
         return
@@ -423,14 +552,15 @@ async def list_seq_msgs(message: Message, state: FSMContext):
     mtype = mapping[message.text]
     msgs = await db.get_sequence_messages(bot_id, mtype)
     if not msgs:
-        await message.answer(f"📭 @{cfg['username']} ke liye abhi koi **{mtype.upper()}** message save nahi hai.")
+        await message.answer(f"📭 @{cfg['username']} ke liye abhi koi <b>{mtype.upper()}</b> message save nahi hai.", parse_mode="HTML")
         return
-    out = f"📋 **@{cfg['username']} — {mtype.upper()} Sequence:**\n\n"
+    out = f"📋 <b>@{cfg['username']} — {mtype.upper()} Sequence:</b>\n<blockquote>"
     for m in msgs:
-        preview = (m.get("text") or "[Media Only]")[:35].replace("\n", " ")
+        preview = (m.get("text") or "[Media Only]")[:32].replace("\n", " ")
         btn = "🔗 Yes" if m.get("button") else "No"
-        out += f"**{m['position']}.** [{m['content_type'].upper()}] `{preview}...` | Button: {btn}\n"
-    await message.answer(out)
+        out += f"<b>{m['position']}.</b> [{m['content_type'].upper()}] {preview}... | Btn: {btn}\n"
+    out += "</blockquote>"
+    await message.answer(out, parse_mode="HTML")
 
 @master_router.message(F.text.in_(["🗑 REMOVE MESSAGE", "❌ REMOVE APPROVAL MSG", "🗑 REMOVE LEAVE MSG"]))
 async def ask_remove_seq(message: Message, state: FSMContext):
@@ -444,7 +574,7 @@ async def ask_remove_seq(message: Message, state: FSMContext):
     }
     await state.update_data(remove_type=mapping[message.text])
     await state.set_state(MasterStates.waiting_remove_pos)
-    await message.answer("🔢 Kaunsi **Position** delete karni hai? Number bhejo (e.g., `1`, `2`):")
+    await message.answer("🔢 Kaunsi <b>Position</b> delete karni hai? Number bhejo (e.g., <code>1</code>, <code>2</code>):", parse_mode="HTML")
 
 @master_router.message(MasterStates.waiting_remove_pos)
 async def exec_remove_seq(message: Message, state: FSMContext):
@@ -459,7 +589,8 @@ async def exec_remove_seq(message: Message, state: FSMContext):
     await state.set_state(None)
     if ok:
         await message.answer(
-            f"✅ Position **{message.text}** delete ho gaya!",
+            f"✅ Position <b>{message.text}</b> delete ho gaya!",
+            parse_mode="HTML",
             reply_markup=get_bot_panel_keyboard(cfg.get("pin_msg", False), message.from_user.id == OWNER_ID)
         )
     else:
@@ -471,7 +602,7 @@ async def ask_reorder(message: Message, state: FSMContext):
     if not bot_id:
         return
     await state.set_state(MasterStates.waiting_reorder)
-    await message.answer("🔀 Kis position ko kahan bhejna hai? Format: `old new` (jaise `3 1` likhne se Position 3 sabse upar aa jayega):")
+    await message.answer("🔀 Kis position ko kahan bhejna hai? Format: <code>old new</code> (jaise <code>3 1</code>):", parse_mode="HTML")
 
 @master_router.message(MasterStates.waiting_reorder)
 async def exec_reorder(message: Message, state: FSMContext):
@@ -480,27 +611,30 @@ async def exec_reorder(message: Message, state: FSMContext):
         return
     parts = (message.text or "").split()
     if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
-        await message.answer("❌ Galat format! Aise bhejo: `3 1`")
+        await message.answer("❌ Galat format! Aise bhejo: <code>3 1</code>", parse_mode="HTML")
         return
     ok = await db.reorder_sequence_messages(bot_id, "join", int(parts[0]), int(parts[1]))
     await state.set_state(None)
     if ok:
         await message.answer(
-            f"✅ Position **{parts[0]}** ko **{parts[1]}** par move kar diya gaya!",
+            f"✅ Position <b>{parts[0]}</b> ko <b>{parts[1]}</b> par move kar diya gaya!",
+            parse_mode="HTML",
             reply_markup=get_bot_panel_keyboard(cfg.get("pin_msg", False), message.from_user.id == OWNER_ID)
         )
     else:
-        await message.answer("❌ Invalid positions! `📋 LIST MESSAGES` check karo.")
+        await message.answer("❌ Invalid positions! <b>📋 LIST MESSAGES</b> check karo.", parse_mode="HTML")
 
 @master_router.message(F.text.startswith("📌 TOGGLE PIN MSG:"))
 async def toggle_bot_pin(message: Message, state: FSMContext):
+    await state.set_state(None)
     bot_id, cfg = await get_active_selected_bot(message, state)
     if not bot_id:
         return
     new_status = not cfg.get("pin_msg", False)
     await db.update_bot_config(bot_id, {"pin_msg": new_status})
     await message.answer(
-        f"📌 @{cfg['username']} ke liye Pin Message ab **{'ON' if new_status else 'OFF'}** hai.",
+        f"📌 @{cfg['username']} ke liye Pin Message ab <b>{'ON' if new_status else 'OFF'}</b> hai.",
+        parse_mode="HTML",
         reply_markup=get_bot_panel_keyboard(new_status, message.from_user.id == OWNER_ID)
     )
 
@@ -512,7 +646,7 @@ async def ask_grant_admin(message: Message, state: FSMContext):
     if not bot_id:
         return
     await state.set_state(MasterStates.waiting_grant_admin)
-    await message.answer("👤 Client ki **Numeric Telegram ID** bhejo jise is bot ka edit access dena hai:")
+    await message.answer("👤 Client ki <b>Numeric Telegram ID</b> bhejo jise is bot ka edit access dena hai:", parse_mode="HTML")
 
 @master_router.message(MasterStates.waiting_grant_admin)
 async def exec_grant_admin(message: Message, state: FSMContext):
@@ -528,7 +662,8 @@ async def exec_grant_admin(message: Message, state: FSMContext):
     await db.add_client_admin(bot_id, int(txt))
     await state.set_state(None)
     await message.answer(
-        f"✅ Client `{txt}` ko **@{cfg['username']}** ka admin access mil gaya hai!",
+        f"✅ Client <code>{txt}</code> ko <b>@{cfg['username']}</b> ka admin access mil gaya hai!",
+        parse_mode="HTML",
         reply_markup=get_bot_panel_keyboard(cfg.get("pin_msg", False), True)
     )
 
@@ -543,7 +678,8 @@ async def delete_selected_bot(message: Message, state: FSMContext):
     await db.delete_client_bot(bot_id)
     await state.clear()
     await message.answer(
-        f"🗑 Bot **@{cfg['username']}** ko system se hata diya gaya hai.",
+        f"🗑 Bot <b>@{cfg['username']}</b> ko system se hata diya gaya hai.",
+        parse_mode="HTML",
         reply_markup=get_master_home_keyboard(True)
     )
 
@@ -563,7 +699,6 @@ async def start_web_server():
 
 async def main():
     await start_web_server()
-    # Boot all saved client bots from MongoDB
     saved_bots = await db.get_all_active_bots()
     for b in saved_bots:
         try:
@@ -572,7 +707,7 @@ async def main():
             logging.error(f"Failed to boot saved bot {b.get('username')}: {e}")
 
     await master_bot.delete_webhook(drop_pending_updates=True)
-    await master_dp.start_polling(master_bot, allowed_updates=["message", "callback_query"])
+    await master_dp.start_polling(master_bot, allowed_updates=master_dp.resolve_used_update_types())
 
 if __name__ == "__main__":
     asyncio.run(main())
