@@ -25,7 +25,6 @@ master_dp = Dispatcher()
 master_router = Router()
 master_dp.include_router(master_router)
 
-# Live running client bots registry: {bot_id: {"bot": Bot, "task": asyncio.Task}}
 running_bots = {}
 
 # --- FSM States ---
@@ -49,14 +48,12 @@ def make_btn(text: str, style: str = None):
             pass
     return KeyboardButton(text=text)
 
-# --- Master Home Keyboard ---
 def get_master_home_keyboard(is_owner: bool):
     buttons = [[make_btn("🤖 MY BOTS / MANAGE BOTS", "primary")]]
     if is_owner:
         buttons.insert(0, [make_btn("➕ ADD NEW CLIENT BOT", "success")])
     return ReplyKeyboardMarkup(keyboard=buttons, resize_keyboard=True)
 
-# --- Colored Admin Panel Keyboard ---
 def get_bot_panel_keyboard(pin_status: bool, is_owner: bool):
     pin_text = "ON" if pin_status else "OFF"
     kb = [
@@ -73,7 +70,6 @@ def get_bot_panel_keyboard(pin_status: bool, is_owner: bool):
     kb.append([make_btn("🔙 BACK TO ALL BOTS")])
     return ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True)
 
-# --- Yes / No Inline Keyboard for Button Prompt ---
 def get_yes_no_button_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[
         [
@@ -207,7 +203,7 @@ async def send_serialized_message(target_bot: Bot, user, msg_data: dict, pin: bo
     except Exception as e:
         logging.error(f"[SEND ERROR] Failed to send {ctype} to {user_id}: {e}")
 
-# --- Client Bot Worker ---
+# --- Client Bot Worker (NO Auto-Decline — Request stays safe in channel) ---
 def create_client_dispatcher(bot_id: int, c_bot: Bot):
     cdp = Dispatcher()
     crouter = Router()
@@ -225,11 +221,13 @@ def create_client_dispatcher(bot_id: int, c_bot: Bot):
     @crouter.chat_join_request()
     async def handle_join_req(update: ChatJoinRequest):
         user = update.from_user
-        logging.info(f"🔥 [JOIN REQUEST TRIGGERED] Bot={bot_id} | User={user.id} ({user.full_name}) | Chat={update.chat.title}")
+        logging.info(f"🔥 [JOIN REQUEST] Bot={bot_id} | User={user.id} ({user.full_name}) | Chat={update.chat.title}")
+        
         cfg = await db.get_bot_config(bot_id)
         if not cfg:
             return
         msgs = await db.get_sequence_messages(bot_id, "join")
+        logging.info(f"📦 Sending {len(msgs)} join messages to {user.id}")
         for idx, m in enumerate(msgs):
             pin_this = cfg.get("pin_msg", False) and (idx == len(msgs) - 1)
             await send_serialized_message(c_bot, user, m, pin=pin_this)
@@ -261,10 +259,10 @@ async def start_client_bot_instance(token: str):
 
     await c_bot.delete_webhook(drop_pending_updates=True)
     cdp = create_client_dispatcher(me.id, c_bot)
-    used_updates = cdp.resolve_used_update_types()
-    logging.info(f"🚀 Booting @{me.username} ({me.id}) with updates: {used_updates}")
+    explicit_updates = ["message", "chat_join_request", "chat_member"]
+    logging.info(f"🚀 Booting @{me.username} ({me.id}) with explicit updates: {explicit_updates}")
     task = asyncio.create_task(
-        cdp.start_polling(c_bot, allowed_updates=used_updates, handle_signals=False)
+        cdp.start_polling(c_bot, allowed_updates=explicit_updates, handle_signals=False)
     )
     running_bots[me.id] = {"bot": c_bot, "task": task}
     return me
@@ -297,7 +295,7 @@ async def master_start(message: Message, state: FSMContext):
 @master_router.message(F.text == "🔙 BACK TO ALL BOTS")
 async def back_to_bots(message: Message, state: FSMContext):
     await state.clear()
-    await show_my_bots(message)
+    await show_my_bots(message, state)
 
 @master_router.message(F.text == "🤖 MY BOTS / MANAGE BOTS")
 async def show_my_bots(message: Message, state: FSMContext):
@@ -400,7 +398,6 @@ async def receive_client_admin(message: Message, state: FSMContext):
         reply_markup=get_bot_panel_keyboard(cfg.get("pin_msg", False), True)
     )
 
-# --- Helper to verify selected bot ---
 async def get_active_selected_bot(message: Message, state: FSMContext):
     data = await state.get_data()
     bot_id = data.get("selected_bot_id")
@@ -414,7 +411,6 @@ async def get_active_selected_bot(message: Message, state: FSMContext):
         return None, None
     return bot_id, cfg
 
-# --- Bot Panel Actions ---
 @master_router.message(F.text == "⚠️ SET INTRO MSG")
 async def ask_intro_msg(message: Message, state: FSMContext):
     bot_id, _ = await get_active_selected_bot(message, state)
@@ -467,7 +463,6 @@ async def capture_seq_content(message: Message, state: FSMContext):
         reply_markup=get_yes_no_button_keyboard()
     )
 
-# --- Inline Callback for YES / NO Button Choice ---
 @master_router.callback_query(F.data.in_(["add_btn:yes", "add_btn:no"]))
 async def handle_button_choice_callback(call: CallbackQuery, state: FSMContext):
     data = await state.get_data()
@@ -489,7 +484,6 @@ async def handle_button_choice_callback(call: CallbackQuery, state: FSMContext):
         await call.answer()
         return
 
-    # If NO clicked -> Save directly without typing!
     cfg = await db.get_bot_config(bot_id)
     pos = await db.add_sequence_message(bot_id, msg_type, serialized)
     await state.set_state(None)
@@ -707,7 +701,7 @@ async def main():
             logging.error(f"Failed to boot saved bot {b.get('username')}: {e}")
 
     await master_bot.delete_webhook(drop_pending_updates=True)
-    await master_dp.start_polling(master_bot, allowed_updates=master_dp.resolve_used_update_types())
+    await master_dp.start_polling(master_bot, allowed_updates=["message", "callback_query"])
 
 if __name__ == "__main__":
     asyncio.run(main())
