@@ -4,7 +4,7 @@ import logging
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.types import (
-    Message, CallbackQuery, ChatJoinRequest, ChatMemberUpdated,
+    Update, Message, CallbackQuery, ChatJoinRequest, ChatMemberUpdated,
     ReplyKeyboardMarkup, KeyboardButton,
     InlineKeyboardMarkup, InlineKeyboardButton,
     MessageEntity
@@ -19,13 +19,19 @@ logging.basicConfig(level=logging.INFO)
 
 MASTER_BOT_TOKEN = os.getenv("BOT_TOKEN")
 OWNER_ID = int(os.getenv("OWNER_ID", "0"))
+# Render automatically sets RENDER_EXTERNAL_URL (e.g., https://welcomedmbot.onrender.com)
+BASE_URL = os.getenv("RENDER_EXTERNAL_URL", "https://welcomedmbot.onrender.com").rstrip("/")
 
 master_bot = Bot(token=MASTER_BOT_TOKEN)
 master_dp = Dispatcher()
 master_router = Router()
 master_dp.include_router(master_router)
 
-running_bots = {}
+# Client bots cache: {bot_id: Bot}
+client_bots_cache = {}
+client_dp = Dispatcher()
+client_router = Router()
+client_dp.include_router(client_router)
 
 # --- FSM States ---
 class MasterStates(StatesGroup):
@@ -203,75 +209,71 @@ async def send_serialized_message(target_bot: Bot, user, msg_data: dict, pin: bo
     except Exception as e:
         logging.error(f"[SEND ERROR] Failed to send {ctype} to {user_id}: {e}")
 
-# --- Client Bot Worker (NO Auto-Decline — Request stays safe in channel) ---
-def create_client_dispatcher(bot_id: int, c_bot: Bot):
-    cdp = Dispatcher()
-    crouter = Router()
-    cdp.include_router(crouter)
+# --- Shared Client Bot Handlers (Webhook Driven — Zero Polling Lag!) ---
+@client_router.message(CommandStart())
+async def client_bot_start(message: Message):
+    me_info = await master_bot.get_me()
+    await message.answer(
+        f"👋 Hello <b>{message.from_user.full_name}</b>!\n"
+        f"⚙️ Admin settings ke liye Master Bot (@{me_info.username}) open karein.",
+        parse_mode="HTML"
+    )
 
-    @crouter.message(CommandStart())
-    async def client_bot_start(message: Message):
-        me_info = await master_bot.get_me()
-        await message.answer(
-            f"👋 Hello <b>{message.from_user.full_name}</b>!\n"
-            f"⚙️ Admin settings ke liye Master Bot (@{me_info.username}) open karein.",
-            parse_mode="HTML"
-        )
+@client_router.chat_join_request()
+async def handle_join_req(update: ChatJoinRequest, bot: Bot):
+    bot_id = bot.id
+    user = update.from_user
+    logging.info(f"🔥 [WEBHOOK JOIN REQUEST] Bot={bot_id} | User={user.id} ({user.full_name}) | Chat={update.chat.title}")
+    
+    cfg = await db.get_bot_config(bot_id)
+    if not cfg:
+        return
+    msgs = await db.get_sequence_messages(bot_id, "join")
+    logging.info(f"📦 Sending {len(msgs)} join messages to {user.id}")
+    for idx, m in enumerate(msgs):
+        pin_this = cfg.get("pin_msg", False) and (idx == len(msgs) - 1)
+        await send_serialized_message(bot, user, m, pin=pin_this)
+        await asyncio.sleep(0.35)
 
-    @crouter.chat_join_request()
-    async def handle_join_req(update: ChatJoinRequest):
-        user = update.from_user
-        logging.info(f"🔥 [JOIN REQUEST] Bot={bot_id} | User={user.id} ({user.full_name}) | Chat={update.chat.title}")
-        
-        cfg = await db.get_bot_config(bot_id)
-        if not cfg:
-            return
-        msgs = await db.get_sequence_messages(bot_id, "join")
-        logging.info(f"📦 Sending {len(msgs)} join messages to {user.id}")
-        for idx, m in enumerate(msgs):
-            pin_this = cfg.get("pin_msg", False) and (idx == len(msgs) - 1)
-            await send_serialized_message(c_bot, user, m, pin=pin_this)
-            await asyncio.sleep(0.4)
+@client_router.chat_member(ChatMemberUpdatedFilter(IS_NOT_MEMBER >> IS_MEMBER))
+async def handle_approved(event: ChatMemberUpdated, bot: Bot):
+    bot_id = bot.id
+    user = event.new_chat_member.user
+    logging.info(f"✅ [WEBHOOK APPROVED/JOINED] Bot={bot_id} | User={user.id}")
+    msgs = await db.get_sequence_messages(bot_id, "approval")
+    for m in msgs:
+        await send_serialized_message(bot, user, m)
+        await asyncio.sleep(0.35)
 
-    @crouter.chat_member(ChatMemberUpdatedFilter(IS_NOT_MEMBER >> IS_MEMBER))
-    async def handle_approved(event: ChatMemberUpdated):
-        user = event.new_chat_member.user
-        msgs = await db.get_sequence_messages(bot_id, "approval")
-        for m in msgs:
-            await send_serialized_message(c_bot, user, m)
-            await asyncio.sleep(0.4)
+@client_router.chat_member(ChatMemberUpdatedFilter(IS_MEMBER >> IS_NOT_MEMBER))
+async def handle_left(event: ChatMemberUpdated, bot: Bot):
+    bot_id = bot.id
+    user = event.old_chat_member.user
+    logging.info(f"🚪 [WEBHOOK LEFT] Bot={bot_id} | User={user.id}")
+    msgs = await db.get_sequence_messages(bot_id, "leave")
+    for m in msgs:
+        await send_serialized_message(bot, user, m)
+        await asyncio.sleep(0.35)
 
-    @crouter.chat_member(ChatMemberUpdatedFilter(IS_MEMBER >> IS_NOT_MEMBER))
-    async def handle_left(event: ChatMemberUpdated):
-        user = event.old_chat_member.user
-        msgs = await db.get_sequence_messages(bot_id, "leave")
-        for m in msgs:
-            await send_serialized_message(c_bot, user, m)
-            await asyncio.sleep(0.4)
-
-    return cdp
-
-async def start_client_bot_instance(token: str):
+# --- Setup Webhook for any Client Bot ---
+async def setup_client_bot_webhook(token: str):
     c_bot = Bot(token=token)
     me = await c_bot.get_me()
-    if me.id in running_bots:
-        await stop_client_bot_instance(me.id)
-
-    await c_bot.delete_webhook(drop_pending_updates=True)
-    cdp = create_client_dispatcher(me.id, c_bot)
-    explicit_updates = ["message", "chat_join_request", "chat_member"]
-    logging.info(f"🚀 Booting @{me.username} ({me.id}) with explicit updates: {explicit_updates}")
-    task = asyncio.create_task(
-        cdp.start_polling(c_bot, allowed_updates=explicit_updates, handle_signals=False)
+    webhook_url = f"{BASE_URL}/webhook/client/{me.id}"
+    await c_bot.set_webhook(
+        url=webhook_url,
+        allowed_updates=["message", "chat_join_request", "chat_member"],
+        drop_pending_updates=True
     )
-    running_bots[me.id] = {"bot": c_bot, "task": task}
+    client_bots_cache[me.id] = c_bot
+    logging.info(f"🌐 Webhook set for @{me.username} ({me.id}) -> {webhook_url}")
     return me
 
-async def stop_client_bot_instance(bot_id: int):
-    entry = running_bots.pop(bot_id, None)
-    if entry:
-        entry["task"].cancel()
-        await entry["bot"].session.close()
+async def remove_client_bot_webhook(bot_id: int):
+    c_bot = client_bots_cache.pop(bot_id, None)
+    if c_bot:
+        await c_bot.delete_webhook(drop_pending_updates=True)
+        await c_bot.session.close()
 
 # --- Master Bot Handlers ---
 @master_router.message(CommandStart())
@@ -362,12 +364,12 @@ async def receive_new_bot_token(message: Message, state: FSMContext):
         return
 
     try:
-        me = await start_client_bot_instance(token)
+        me = await setup_client_bot_webhook(token)
         await db.register_client_bot(me.id, token, me.username, me.first_name)
         await state.update_data(new_bot_id=me.id, selected_bot_id=me.id)
         await state.set_state(MasterStates.waiting_client_admin_id)
         await message.answer(
-            f"🎉 <b>Bot Live Ho Gaya!</b>\n"
+            f"🎉 <b>Bot Live Ho Gaya (Webhook Active)!</b>\n"
             f"<blockquote>🤖 Name: <b>{me.first_name}</b> (@{me.username})</blockquote>\n"
             f"👤 Kya aap kisi client ko is bot ka admin access dena chahte hain?\n"
             f"Client ki <b>Numeric Telegram ID</b> bhejo, ya khud manage karne ke liye <b>SKIP</b> likh kar bhejo.",
@@ -668,7 +670,7 @@ async def delete_selected_bot(message: Message, state: FSMContext):
     bot_id, cfg = await get_active_selected_bot(message, state)
     if not bot_id:
         return
-    await stop_client_bot_instance(bot_id)
+    await remove_client_bot_webhook(bot_id)
     await db.delete_client_bot(bot_id)
     await state.clear()
     await message.answer(
@@ -677,28 +679,48 @@ async def delete_selected_bot(message: Message, state: FSMContext):
         reply_markup=get_master_home_keyboard(True)
     )
 
+# --- Webhook Receiver Endpoint for Client Bots ---
+async def handle_client_webhook(request: web.Request):
+    bot_id = int(request.match_info["bot_id"])
+    c_bot = client_bots_cache.get(bot_id)
+    if not c_bot:
+        cfg = await db.get_bot_config(bot_id)
+        if not cfg:
+            return web.Response(status=404, text="Bot not found")
+        c_bot = Bot(token=cfg["token"])
+        client_bots_cache[bot_id] = c_bot
+
+    try:
+        data = await request.json()
+        update = Update.model_validate(data, context={"bot": c_bot})
+        asyncio.create_task(client_dp.feed_update(c_bot, update))
+    except Exception as e:
+        logging.error(f"Webhook parse error for bot {bot_id}: {e}")
+    return web.Response(text="OK")
+
 # --- Keep-Alive Web Server ---
 async def health_check(request):
-    return web.Response(text=f"Master Bot Alive! Active Client Bots: {len(running_bots)}")
+    return web.Response(text=f"Master Bot & Webhooks Alive! Active Bots: {len(client_bots_cache)}")
 
-async def start_web_server():
+async def main():
     app = web.Application()
     app.router.add_get("/", health_check)
     app.router.add_get("/ping", health_check)
+    app.router.add_post("/webhook/client/{bot_id}", handle_client_webhook)
+
     runner = web.AppRunner(app)
     await runner.setup()
     port = int(os.getenv("PORT", 8080))
     site = web.TCPSite(runner, "0.0.0.0", port)
     await site.start()
 
-async def main():
-    await start_web_server()
+    # Set webhooks for all saved client bots from MongoDB
     saved_bots = await db.get_all_active_bots()
     for b in saved_bots:
         try:
-            await start_client_bot_instance(b["token"])
+            await setup_client_bot_webhook(b["token"])
         except Exception as e:
-            logging.error(f"Failed to boot saved bot {b.get('username')}: {e}")
+            logging.error(f"Failed to set webhook for {b.get('username')}: {e}")
 
     await master_bot.delete_webhook(drop_pending_updates=True)
     await master_dp.start_polling(master_bot, allowed_updates=["message", "callback_query"])
