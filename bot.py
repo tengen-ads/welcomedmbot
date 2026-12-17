@@ -1,5 +1,4 @@
 import os
-import io
 import asyncio
 import logging
 from aiohttp import web
@@ -8,7 +7,7 @@ from aiogram.types import (
     Update, Message, CallbackQuery, ChatJoinRequest, ChatMemberUpdated,
     ReplyKeyboardMarkup, KeyboardButton,
     InlineKeyboardMarkup, InlineKeyboardButton,
-    MessageEntity, BufferedInputFile
+    MessageEntity
 )
 from aiogram.filters import CommandStart, ChatMemberUpdatedFilter, IS_MEMBER, IS_NOT_MEMBER
 from aiogram.fsm.context import FSMContext
@@ -22,6 +21,8 @@ MASTER_BOT_TOKEN = os.getenv("BOT_TOKEN")
 OWNER_ID = int(os.getenv("OWNER_ID", "0"))
 BASE_URL = os.getenv("RENDER_EXTERNAL_URL", "https://welcomedmbot.onrender.com").rstrip("/")
 
+DEFAULT_GREETING = "Hlo {name} 👋 Bhai apka request channel me aa gya h. Thodi der me approve ho jayega ✅"
+
 master_bot = Bot(token=MASTER_BOT_TOKEN)
 master_dp = Dispatcher()
 master_router = Router()
@@ -32,11 +33,15 @@ client_dp = Dispatcher()
 client_router = Router()
 client_dp.include_router(client_router)
 
+# Track which user is currently uploading directly to a client bot
+pending_client_uploads = {}  # {user_id: {"bot_id": int, "msg_type": str}}
+
 # --- FSM States ---
 class MasterStates(StatesGroup):
     waiting_new_token = State()
     waiting_client_admin_id = State()
     waiting_intro = State()
+    waiting_greeting_text = State()
     waiting_msg_content = State()
     waiting_msg_button_choice = State()
     waiting_msg_button_input = State()
@@ -59,10 +64,12 @@ def get_master_home_keyboard(is_owner: bool):
         buttons.insert(0, [make_btn("➕ ADD NEW CLIENT BOT", "success")])
     return ReplyKeyboardMarkup(keyboard=buttons, resize_keyboard=True)
 
-def get_bot_panel_keyboard(pin_status: bool, is_owner: bool):
+def get_bot_panel_keyboard(pin_status: bool, greeting_on: bool, is_owner: bool):
     pin_text = "ON" if pin_status else "OFF"
+    greet_text = "ON" if greeting_on else "OFF"
     kb = [
-        [make_btn("⚠️ SET INTRO MSG", "primary")],
+        [make_btn("⚠️ SET INTRO MSG", "primary"), make_btn(f"👤 AUTO GREETING: {greet_text}", "success" if greeting_on else "danger")],
+        [make_btn("✍️ EDIT GREETING MSG", "primary")],
         [make_btn("➕ ADD MESSAGE", "success"), make_btn("🗑 REMOVE MESSAGE", "danger")],
         [make_btn("🔀 REORDER MESSAGE", "primary"), make_btn("📋 LIST MESSAGES", "primary")],
         [make_btn("✅ ADD APPROVAL MSG", "success"), make_btn("❌ REMOVE APPROVAL MSG", "danger")],
@@ -138,8 +145,8 @@ def apply_user_variables(text: str, entities_data: list, user) -> tuple[str, lis
             )
     return new_text, final_entities
 
-# --- Transfer Media to Client Bot so client bot gets its OWN valid file_id ---
-async def serialize_and_rehost_media(message: Message, target_bot_id: int, uploader_user_id: int):
+# --- Extract Message & Premium Emojis Directly (NO Download Needed) ---
+def extract_message_data(message: Message):
     data = {
         "content_type": message.content_type,
         "text": message.text or message.caption or "",
@@ -160,61 +167,16 @@ async def serialize_and_rehost_media(message: Message, target_bot_id: int, uploa
         if ent.type == "custom_emoji":
             premium_count += 1
 
-    # Identify if message has media
-    master_file_id = None
-    filename = "file"
     if message.photo:
-        master_file_id = message.photo[-1].file_id
-        filename = "photo.jpg"
+        data["file_id"] = message.photo[-1].file_id
     elif message.document:
-        master_file_id = message.document.file_id
-        filename = message.document.file_name or "document.apk"
+        data["file_id"] = message.document.file_id
     elif message.video:
-        master_file_id = message.video.file_id
-        filename = message.video.file_name or "video.mp4"
+        data["file_id"] = message.video.file_id
     elif message.voice:
-        master_file_id = message.voice.file_id
-        filename = "voice.ogg"
+        data["file_id"] = message.voice.file_id
     elif message.audio:
-        master_file_id = message.audio.file_id
-        filename = message.audio.file_name or "audio.mp3"
-
-    if master_file_id:
-        # Download from Master Bot and re-upload via Client Bot to get Client Bot's own file_id
-        c_bot = client_bots_cache.get(target_bot_id)
-        if not c_bot:
-            cfg = await db.get_bot_config(target_bot_id)
-            c_bot = Bot(token=cfg["token"])
-            client_bots_cache[target_bot_id] = c_bot
-
-        file_info = await master_bot.get_file(master_file_id)
-        buf = io.BytesIO()
-        await master_bot.download_file(file_info.file_path, destination=buf)
-        input_file = BufferedInputFile(buf.getvalue(), filename=filename)
-
-        # Send silent temp copy via client bot to owner to capture client bot's own file_id, then delete temp msg
-        temp_msg = None
-        if message.photo:
-            temp_msg = await c_bot.send_photo(uploader_user_id, photo=input_file, disable_notification=True)
-            data["file_id"] = temp_msg.photo[-1].file_id
-        elif message.document:
-            temp_msg = await c_bot.send_document(uploader_user_id, document=input_file, disable_notification=True)
-            data["file_id"] = temp_msg.document.file_id
-        elif message.video:
-            temp_msg = await c_bot.send_video(uploader_user_id, video=input_file, disable_notification=True)
-            data["file_id"] = temp_msg.video.file_id
-        elif message.voice:
-            temp_msg = await c_bot.send_voice(uploader_user_id, voice=input_file, disable_notification=True)
-            data["file_id"] = temp_msg.voice.file_id
-        elif message.audio:
-            temp_msg = await c_bot.send_audio(uploader_user_id, audio=input_file, disable_notification=True)
-            data["file_id"] = temp_msg.audio.file_id
-
-        if temp_msg:
-            try:
-                await c_bot.delete_message(uploader_user_id, temp_msg.message_id)
-            except Exception:
-                pass
+        data["file_id"] = message.audio.file_id
 
     return data, premium_count
 
@@ -263,18 +225,55 @@ async def client_bot_start(message: Message):
         parse_mode="HTML"
     )
 
+@client_router.message()
+async def capture_direct_client_media(message: Message):
+    uid = message.from_user.id
+    pending = pending_client_uploads.get(uid)
+    if not pending:
+        return
+
+    bot_id = pending["bot_id"]
+    msg_type = pending["msg_type"]
+    c_bot = message.bot
+
+    if c_bot.id != bot_id:
+        return
+
+    data, premium_count = extract_message_data(message)
+    pos = await db.add_sequence_message(bot_id, msg_type, data)
+    pending_client_uploads.pop(uid, None)
+
+    await message.answer(
+        f"✅ <b>Saved Directly!</b>\n"
+        f"<blockquote>Position <b>{pos}</b> ({msg_type.upper()}) saved!\n"
+        f"✨ Premium emojis: <b>{premium_count}</b>\n"
+        f"📦 Size limit: <b>Unlimited (Direct Save)</b></blockquote>",
+        parse_mode="HTML"
+    )
+
 @client_router.chat_join_request()
 async def handle_join_req(update: ChatJoinRequest):
     c_bot = update.bot
     bot_id = c_bot.id
     user = update.from_user
-    logging.info(f"🔥 [JOIN REQUEST RECEIVED] Bot={bot_id} | User={user.id} ({user.full_name}) | Chat={update.chat.title}")
+    logging.info(f"🔥 [JOIN REQUEST] Bot={bot_id} | User={user.id} ({user.full_name}) | Chat={update.chat.title}")
     
     cfg = await db.get_bot_config(bot_id)
     if not cfg:
         return
+
+    # 1. Top Auto-Name Greeting (Always sent FIRST if enabled)
+    if cfg.get("auto_greeting", True):
+        greet_template = cfg.get("greeting_text", DEFAULT_GREETING)
+        greet_text = greet_template.replace("{name}", user.full_name or "Member").replace("{username}", f"@{user.username}" if user.username else (user.full_name or "Member"))
+        try:
+            await c_bot.send_message(user.id, text=greet_text, disable_web_page_preview=True)
+            await asyncio.sleep(0.3)
+        except Exception as e:
+            logging.error(f"❌ [GREETING ERROR] {e}")
+
+    # 2. Sequence Messages (APKs, Videos, Voice Notes, Premium Emojis)
     msgs = await db.get_sequence_messages(bot_id, "join")
-    logging.info(f"📦 Sending {len(msgs)} join messages to {user.id}")
     for idx, m in enumerate(msgs):
         pin_this = cfg.get("pin_msg", False) and (idx == len(msgs) - 1)
         await send_serialized_message(c_bot, user, m, pin=pin_this)
@@ -326,6 +325,7 @@ async def remove_client_bot_webhook(bot_id: int):
 @master_router.message(CommandStart())
 async def master_start(message: Message, state: FSMContext):
     await state.clear()
+    pending_client_uploads.pop(message.from_user.id, None)
     uid = message.from_user.id
     is_owner = (uid == OWNER_ID)
     bots = await db.get_user_accessible_bots(uid, OWNER_ID)
@@ -344,11 +344,13 @@ async def master_start(message: Message, state: FSMContext):
 @master_router.message(F.text == "🔙 BACK TO ALL BOTS")
 async def back_to_bots(message: Message, state: FSMContext):
     await state.clear()
+    pending_client_uploads.pop(message.from_user.id, None)
     await show_my_bots(message, state)
 
 @master_router.message(F.text == "🤖 MY BOTS / MANAGE BOTS")
 async def show_my_bots(message: Message, state: FSMContext):
     await state.set_state(None)
+    pending_client_uploads.pop(message.from_user.id, None)
     uid = message.from_user.id
     bots = await db.get_user_accessible_bots(uid, OWNER_ID)
     if not bots:
@@ -384,11 +386,12 @@ async def select_bot_callback(call: CallbackQuery, state: FSMContext):
 
     await state.update_data(selected_bot_id=bot_id)
     await state.set_state(None)
+    pending_client_uploads.pop(uid, None)
     await call.message.answer(
         f"✅ <b>Selected Bot: {cfg['first_name']} (@{cfg['username']})</b>\n"
         f"<blockquote>{cfg.get('intro_msg', 'Ready to edit!')}</blockquote>",
         parse_mode="HTML",
-        reply_markup=get_bot_panel_keyboard(cfg.get("pin_msg", False), uid == OWNER_ID)
+        reply_markup=get_bot_panel_keyboard(cfg.get("pin_msg", False), cfg.get("auto_greeting", True), uid == OWNER_ID)
     )
     await call.answer()
 
@@ -444,7 +447,7 @@ async def receive_client_admin(message: Message, state: FSMContext):
     await message.answer(
         f"⚙️ Ab neeche ke buttons se <b>@{cfg['username']}</b> ke welcome messages set karein:",
         parse_mode="HTML",
-        reply_markup=get_bot_panel_keyboard(cfg.get("pin_msg", False), True)
+        reply_markup=get_bot_panel_keyboard(cfg.get("pin_msg", False), cfg.get("auto_greeting", True), True)
     )
 
 async def get_active_selected_bot(message: Message, state: FSMContext):
@@ -459,6 +462,47 @@ async def get_active_selected_bot(message: Message, state: FSMContext):
         await message.answer("⛔ Is bot par aapka access nahi hai.")
         return None, None
     return bot_id, cfg
+
+# --- Auto-Greeting Toggle & Edit ---
+@master_router.message(F.text.startswith("👤 AUTO GREETING:"))
+async def toggle_auto_greeting(message: Message, state: FSMContext):
+    await state.set_state(None)
+    bot_id, cfg = await get_active_selected_bot(message, state)
+    if not bot_id:
+        return
+    new_status = not cfg.get("auto_greeting", True)
+    await db.update_bot_config(bot_id, {"auto_greeting": new_status})
+    await message.answer(
+        f"👤 @{cfg['username']} ke liye Auto-Name Greeting ab <b>{'ON' if new_status else 'OFF'}</b> hai.",
+        parse_mode="HTML",
+        reply_markup=get_bot_panel_keyboard(cfg.get("pin_msg", False), new_status, message.from_user.id == OWNER_ID)
+    )
+
+@master_router.message(F.text == "✍️ EDIT GREETING MSG")
+async def ask_greeting_msg(message: Message, state: FSMContext):
+    bot_id, cfg = await get_active_selected_bot(message, state)
+    if not bot_id:
+        return
+    current = cfg.get("greeting_text", DEFAULT_GREETING)
+    await state.set_state(MasterStates.waiting_greeting_text)
+    await message.answer(
+        f"✍️ <b>Naya Auto-Name Greeting likh kar bhejo:</b>\n\n"
+        f"<blockquote>Current: <code>{current}</code>\n\n"
+        f"💡 Naam ke liye <code>{{name}}</code> likhna!</blockquote>",
+        parse_mode="HTML"
+    )
+
+@master_router.message(MasterStates.waiting_greeting_text)
+async def save_greeting_msg(message: Message, state: FSMContext):
+    bot_id, cfg = await get_active_selected_bot(message, state)
+    if not bot_id:
+        return
+    await db.update_bot_config(bot_id, {"greeting_text": message.text or DEFAULT_GREETING})
+    await state.set_state(None)
+    await message.answer(
+        "✅ Auto-Name Greeting update ho gaya!",
+        reply_markup=get_bot_panel_keyboard(cfg.get("pin_msg", False), cfg.get("auto_greeting", True), message.from_user.id == OWNER_ID)
+    )
 
 @master_router.message(F.text == "⚠️ SET INTRO MSG")
 async def ask_intro_msg(message: Message, state: FSMContext):
@@ -477,12 +521,12 @@ async def save_intro_msg(message: Message, state: FSMContext):
     await state.set_state(None)
     await message.answer(
         "✅ Intro message update ho gaya!",
-        reply_markup=get_bot_panel_keyboard(cfg.get("pin_msg", False), message.from_user.id == OWNER_ID)
+        reply_markup=get_bot_panel_keyboard(cfg.get("pin_msg", False), cfg.get("auto_greeting", True), message.from_user.id == OWNER_ID)
     )
 
 @master_router.message(F.text.in_(["➕ ADD MESSAGE", "✅ ADD APPROVAL MSG", "🚪 ADD LEAVE MSG"]))
 async def start_add_seq_msg(message: Message, state: FSMContext):
-    bot_id, _ = await get_active_selected_bot(message, state)
+    bot_id, cfg = await get_active_selected_bot(message, state)
     if not bot_id:
         return
     mapping = {
@@ -490,33 +534,37 @@ async def start_add_seq_msg(message: Message, state: FSMContext):
         "✅ ADD APPROVAL MSG": "approval",
         "🚪 ADD LEAVE MSG": "leave"
     }
-    await state.update_data(msg_type=mapping[message.text])
+    msg_type = mapping[message.text]
+    await state.update_data(msg_type=msg_type)
+    pending_client_uploads[message.from_user.id] = {"bot_id": bot_id, "msg_type": msg_type}
     await state.set_state(MasterStates.waiting_msg_content)
     await message.answer(
-        f"📩 Apna <b>{mapping[message.text].upper()}</b> message bhejo (Text, Photo, APK, Video ya Voice note — Premium Emojis ke saath):\n\n"
-        f"<blockquote>💡 Tip: Member ka naam dikhane ke liye message mein <code>{{name}}</code> ya <code>{{mention}}</code> likh sakte ho!</blockquote>",
+        f"📩 Apna <b>{msg_type.upper()}</b> message bhejo:\n\n"
+        f"<blockquote>• <b>Text message:</b> Yahan Master Bot mein bhej do.\n"
+        f"• <b>Media / APK / 100MB+ Video / Voice:</b> Seedhe <b>@{cfg['username']}</b> ki chat mein bhej do — 1 second mein direct save ho jayega!</blockquote>",
         parse_mode="HTML"
     )
 
 @master_router.message(MasterStates.waiting_msg_content)
 async def capture_seq_content(message: Message, state: FSMContext):
-    data = await state.get_data()
-    bot_id = data.get("selected_bot_id")
-    if not bot_id:
-        return
-    wait_msg = await message.answer("⏳ <i>Processing media & emojis...</i>", parse_mode="HTML")
-    try:
-        serialized, premium_count = await serialize_and_rehost_media(message, bot_id, message.from_user.id)
-    except Exception as e:
-        await wait_msg.edit_text(
-            f"❌ Media process karne mein error aaya! Pehle client bot ko ek baar <code>/start</code> bhej do.\n<code>{e}</code>",
-            parse_mode="HTML"
-        )
+    # If user sent media to Master Bot by mistake, guide them gently
+    if any([message.photo, message.document, message.video, message.voice, message.audio]):
+        data = await state.get_data()
+        bot_id = data.get("selected_bot_id")
+        cfg = await db.get_bot_config(bot_id)
+        if cfg:
+            await message.answer(
+                f"📦 <b>Media / Video / APK / Voice</b> ko seedhe <b>@{cfg['username']}</b> ki chat mein bhejo!\n"
+                f"<blockquote>Wahan bhejte hi bina kisi size limit ke 1 second mein save ho jayega.</blockquote>",
+                parse_mode="HTML"
+            )
         return
 
+    serialized, premium_count = extract_message_data(message)
+    pending_client_uploads.pop(message.from_user.id, None)
     await state.update_data(serialized=serialized)
     await state.set_state(MasterStates.waiting_msg_button_choice)
-    await wait_msg.edit_text(
+    await message.answer(
         f"✔️ <b>Message captured!</b>\n"
         f"<blockquote>✨ Premium emoji captured: <b>{premium_count}</b>\n\n"
         f"<b>Add a button?</b>\n"
@@ -560,7 +608,7 @@ async def handle_button_choice_callback(call: CallbackQuery, state: FSMContext):
     await call.message.answer(
         f"⚙️ <b>@{cfg['username']}</b> — Agla action chunein:",
         parse_mode="HTML",
-        reply_markup=get_bot_panel_keyboard(cfg.get("pin_msg", False), call.from_user.id == OWNER_ID)
+        reply_markup=get_bot_panel_keyboard(cfg.get("pin_msg", False), cfg.get("auto_greeting", True), call.from_user.id == OWNER_ID)
     )
     await call.answer("Saved without button!")
 
@@ -591,12 +639,13 @@ async def capture_seq_button_text(message: Message, state: FSMContext):
         f"🐉 <b>Message Sequence</b>\n"
         f"<blockquote>These messages are sent automatically on {msg_type.upper()} event.</blockquote>",
         parse_mode="HTML",
-        reply_markup=get_bot_panel_keyboard(cfg.get("pin_msg", False), message.from_user.id == OWNER_ID)
+        reply_markup=get_bot_panel_keyboard(cfg.get("pin_msg", False), cfg.get("auto_greeting", True), message.from_user.id == OWNER_ID)
     )
 
 @master_router.message(F.text.in_(["📋 LIST MESSAGES", "📋 LIST APPROVAL MSGS", "📋 LIST LEAVE MSGS"]))
 async def list_seq_msgs(message: Message, state: FSMContext):
     await state.set_state(None)
+    pending_client_uploads.pop(message.from_user.id, None)
     bot_id, cfg = await get_active_selected_bot(message, state)
     if not bot_id:
         return
@@ -620,6 +669,7 @@ async def list_seq_msgs(message: Message, state: FSMContext):
 
 @master_router.message(F.text.in_(["🗑 REMOVE MESSAGE", "❌ REMOVE APPROVAL MSG", "🗑 REMOVE LEAVE MSG"]))
 async def ask_remove_seq(message: Message, state: FSMContext):
+    pending_client_uploads.pop(message.from_user.id, None)
     bot_id, _ = await get_active_selected_bot(message, state)
     if not bot_id:
         return
@@ -647,13 +697,14 @@ async def exec_remove_seq(message: Message, state: FSMContext):
         await message.answer(
             f"✅ Position <b>{message.text}</b> delete ho gaya!",
             parse_mode="HTML",
-            reply_markup=get_bot_panel_keyboard(cfg.get("pin_msg", False), message.from_user.id == OWNER_ID)
+            reply_markup=get_bot_panel_keyboard(cfg.get("pin_msg", False), cfg.get("auto_greeting", True), message.from_user.id == OWNER_ID)
         )
     else:
         await message.answer("❌ Is position par koi message nahi mila.")
 
 @master_router.message(F.text == "🔀 REORDER MESSAGE")
 async def ask_reorder(message: Message, state: FSMContext):
+    pending_client_uploads.pop(message.from_user.id, None)
     bot_id, _ = await get_active_selected_bot(message, state)
     if not bot_id:
         return
@@ -675,7 +726,7 @@ async def exec_reorder(message: Message, state: FSMContext):
         await message.answer(
             f"✅ Position <b>{parts[0]}</b> ko <b>{parts[1]}</b> par move kar diya gaya!",
             parse_mode="HTML",
-            reply_markup=get_bot_panel_keyboard(cfg.get("pin_msg", False), message.from_user.id == OWNER_ID)
+            reply_markup=get_bot_panel_keyboard(cfg.get("pin_msg", False), cfg.get("auto_greeting", True), message.from_user.id == OWNER_ID)
         )
     else:
         await message.answer("❌ Invalid positions! <b>📋 LIST MESSAGES</b> check karo.", parse_mode="HTML")
@@ -683,6 +734,7 @@ async def exec_reorder(message: Message, state: FSMContext):
 @master_router.message(F.text.startswith("📌 TOGGLE PIN MSG:"))
 async def toggle_bot_pin(message: Message, state: FSMContext):
     await state.set_state(None)
+    pending_client_uploads.pop(message.from_user.id, None)
     bot_id, cfg = await get_active_selected_bot(message, state)
     if not bot_id:
         return
@@ -691,7 +743,7 @@ async def toggle_bot_pin(message: Message, state: FSMContext):
     await message.answer(
         f"📌 @{cfg['username']} ke liye Pin Message ab <b>{'ON' if new_status else 'OFF'}</b> hai.",
         parse_mode="HTML",
-        reply_markup=get_bot_panel_keyboard(new_status, message.from_user.id == OWNER_ID)
+        reply_markup=get_bot_panel_keyboard(new_status, cfg.get("auto_greeting", True), message.from_user.id == OWNER_ID)
     )
 
 @master_router.message(F.text == "👤 GIVE CLIENT ACCESS")
@@ -720,7 +772,7 @@ async def exec_grant_admin(message: Message, state: FSMContext):
     await message.answer(
         f"✅ Client <code>{txt}</code> ko <b>@{cfg['username']}</b> ka admin access mil gaya hai!",
         parse_mode="HTML",
-        reply_markup=get_bot_panel_keyboard(cfg.get("pin_msg", False), True)
+        reply_markup=get_bot_panel_keyboard(cfg.get("pin_msg", False), cfg.get("auto_greeting", True), True)
     )
 
 @master_router.message(F.text == "🗑 DELETE THIS BOT")
